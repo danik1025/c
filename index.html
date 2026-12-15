@@ -74,7 +74,7 @@ $cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
     Set-Content $cfg -Encoding ascii
 
 # 5. PowerShell as the default SSH shell
-New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force | Out-Null
+if (-not (Test-Path 'HKLM:\SOFTWARE\OpenSSH')) { New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' | Out-Null }
 New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
     -Value 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' | Out-Null
 
