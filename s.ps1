@@ -91,3 +91,31 @@ Write-Host ("PC:   " + $env:COMPUTERNAME)
 Write-Host ("User: " + $env:USERNAME)
 Write-Host ("IP:   " + ($ips -join ', '))
 Write-Host ("OS:   " + $os.Caption + ' ' + $os.Version + ' / PS ' + $PSVersionTable.PSVersion)
+
+# 7. Tailscale (Windows 10 and newer only)
+$ErrorActionPreference = 'Continue'
+if ([int]($os.Version.Split('.')[0]) -lt 10) {
+    Write-Host ''
+    Write-Host 'Tailscale skipped: it needs Windows 10 or newer.' -ForegroundColor Yellow
+    return
+}
+$ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+if (-not (Test-Path $ts)) {
+    $a = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'x86' { 'x86' } default { 'amd64' } }
+    $msi = Join-Path $env:TEMP 'tailscale-setup.msi'
+    Write-Host ''
+    Write-Host 'Installing Tailscale...'
+    (New-Object Net.WebClient).DownloadFile("https://pkgs.tailscale.com/stable/tailscale-setup-latest-$a.msi", $msi)
+    Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/quiet', '/norestart' -Wait
+    Remove-Item $msi -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 5
+}
+if (-not (Test-Path $ts)) {
+    Write-Host 'ERROR: Tailscale did not install. SSH part above is still done.' -ForegroundColor Red
+    return
+}
+Write-Host ''
+Write-Host '=== TAILSCALE: scan the QR code or open the link below, sign in, approve ===' -ForegroundColor Green
+& $ts up --unattended --advertise-tags=tag:crocus --qr
+Write-Host ''
+Write-Host ("Tailscale IP: " + ((& $ts ip -4) -join ', '))
