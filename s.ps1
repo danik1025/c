@@ -1,7 +1,12 @@
 # CROCUS: enable key-only SSH access for the admin Mac.
 # Run in an elevated PowerShell:
-#   irm http://<mac-ip>:8000/s.ps1 | iex
+#   irm danik1025.github.io/c | iex
+# On Windows 8.1 and older, first run:
+#   [Net.ServicePointManager]::SecurityProtocol='Tls12'
 # Safe to run more than once.
+
+$src = 'https://danik1025.github.io/c/'
+$pub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi3MxojCRU8Lj2tBnGj9tEdtVpkgumtYliBvhHTMwp5 crocus-admin'
 
 $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -9,30 +14,59 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     return
 }
 
+# Old Windows defaults to TLS 1.0; GitHub needs 1.2
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+
+# 32-bit PowerShell on 64-bit Windows: start over in the native one
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    Write-Host 'Switching to 64-bit PowerShell...'
+    $native = Join-Path $env:windir 'sysnative\WindowsPowerShell\v1.0\powershell.exe'
+    & $native -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol = 3072; iex (New-Object Net.WebClient).DownloadString('$src')"
+    return
+}
+
 $ErrorActionPreference = 'Stop'
-$pub = 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOi3MxojCRU8Lj2tBnGj9tEdtVpkgumtYliBvhHTMwp5 crocus-admin'
 
 # 1. OpenSSH Server
-$cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*'
-if ($cap.State -ne 'Installed') {
-    Write-Host 'Installing OpenSSH Server (needs internet, can take a few minutes)...'
-    Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+    $cap = $null
+    if (Get-Command Get-WindowsCapability -ErrorAction SilentlyContinue) {
+        $cap = Get-WindowsCapability -Online -Name 'OpenSSH.Server*' -ErrorAction SilentlyContinue
+    }
+    if ($cap) {
+        # Windows 10 1809+ / 11: built-in optional feature
+        Write-Host 'Installing OpenSSH Server (needs internet, can take a few minutes)...'
+        Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+    } else {
+        # Older Windows: Microsoft's standalone build from github.com/PowerShell/Win32-OpenSSH
+        $arch = if ([Environment]::Is64BitOperatingSystem) { 'Win64' } else { 'Win32' }
+        $zip = Join-Path $env:TEMP "OpenSSH-$arch.zip"
+        $dest = Join-Path $env:ProgramFiles 'OpenSSH'
+        Write-Host "Old Windows detected. Downloading OpenSSH-$arch from Microsoft's GitHub..."
+        (New-Object Net.WebClient).DownloadFile("https://github.com/PowerShell/Win32-OpenSSH/releases/latest/download/OpenSSH-$arch.zip", $zip)
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $tmp = Join-Path $env:TEMP 'OpenSSH-extract'
+        if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+        if (-not (Test-Path $dest)) { New-Item -ItemType Directory -Path $dest | Out-Null }
+        Copy-Item (Join-Path $tmp "OpenSSH-$arch\*") $dest -Recurse -Force
+        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $dest 'install-sshd.ps1')
+        Remove-Item $zip, $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 Set-Service sshd -StartupType Automatic
 Start-Service sshd
 
 # 2. Firewall: port 22 on every network profile
-if (-not (Get-NetFirewallRule -Name 'CROCUS-SSH' -ErrorAction SilentlyContinue)) {
-    New-NetFirewallRule -Name 'CROCUS-SSH' -DisplayName 'CROCUS SSH (22)' `
-        -Direction Inbound -Protocol TCP -LocalPort 22 -Action Allow -Profile Any | Out-Null
-}
+& netsh advfirewall firewall delete rule name='CROCUS SSH (22)' | Out-Null
+& netsh advfirewall firewall add rule name='CROCUS SSH (22)' dir=in action=allow protocol=TCP localport=22 | Out-Null
 
 # 3. Public key for administrators (SIDs, so it works on any Windows language)
 $keys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'
 if (-not (Test-Path $keys) -or -not (Select-String -Path $keys -SimpleMatch $pub -Quiet)) {
     Add-Content -Path $keys -Value $pub -Encoding ascii
 }
-icacls $keys /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+& icacls $keys /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
 
 # 4. Keys only, no password logins over SSH
 $cfg = Join-Path $env:ProgramData 'ssh\sshd_config'
@@ -47,11 +81,13 @@ New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType
 Restart-Service sshd
 
 # 6. What to send back
-$ips = Get-NetIPAddress -AddressFamily IPv4 |
-    Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-    ForEach-Object { $_.IPAddress }
+$ips = [Net.Dns]::GetHostAddresses($env:COMPUTERNAME) |
+    Where-Object { $_.AddressFamily -eq 'InterNetwork' -and $_.ToString() -notlike '169.254.*' } |
+    ForEach-Object { $_.ToString() }
+$os = Get-WmiObject Win32_OperatingSystem
 Write-Host ''
-Write-Host '=== DONE. Send these three lines ===' -ForegroundColor Green
+Write-Host '=== DONE. Send these lines ===' -ForegroundColor Green
 Write-Host ("PC:   " + $env:COMPUTERNAME)
 Write-Host ("User: " + $env:USERNAME)
 Write-Host ("IP:   " + ($ips -join ', '))
+Write-Host ("OS:   " + $os.Caption + ' ' + $os.Version + ' / PS ' + $PSVersionTable.PSVersion)
